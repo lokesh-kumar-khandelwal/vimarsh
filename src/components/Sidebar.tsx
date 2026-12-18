@@ -18,6 +18,8 @@ interface SidebarProps {
   onResetDatabase: () => void;
   showResetControl?: boolean;
   onClose?: () => void;
+  activeDatasetName?: string;
+  isCustomDataset?: boolean;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -26,6 +28,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onResetDatabase,
   showResetControl = true,
   onClose,
+  activeDatasetName,
+  isCustomDataset = false,
 }) => {
   const [sidebarTab, setSidebarTab] = useState<'schema' | 'joins' | 'glossary'>(
     'schema'
@@ -120,7 +124,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-mono uppercase tracking-wider rounded-none border border-[#e4e4e7]/40 bg-[#0c0c0e] text-[#e4e4e7] hover:border-[#38bdf8] hover:text-[#38bdf8] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-              <span>Reset Sample Database</span>
+              <span>
+                {isCustomDataset ? 'Reset to Demo Database' : 'Reset Sample Database'}
+              </span>
             </button>
           )}
 
@@ -149,11 +155,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <div className="space-y-0.5">
               <p className="font-mono font-bold uppercase tracking-wider text-[#f87171]">
-                Recreate the in-memory sample database?
+                {isCustomDataset
+                  ? 'Reset worker back to the built-in e-commerce demo?'
+                  : 'Recreate the in-memory sample database?'}
               </p>
               <p className="text-[#e4e4e7]/75">
-                This will destroy and re-seed the SQLite Web Worker database back
-                to its initial sample state.
+                {isCustomDataset
+                  ? `This switches away from "${activeDatasetName ?? 'custom dataset'}" and re-seeds the SQLite Web Worker to the built-in demo. Your saved datasets in IndexedDB remain intact.`
+                  : 'This will destroy and re-seed the SQLite Web Worker database back to its initial sample state.'}
               </p>
             </div>
           </div>
@@ -190,7 +199,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="space-y-3">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
               {schemaContext.tables.map((table) => {
-                const isOpen = Boolean(expandedTables[table.name]);
+                const isOpen =
+                  table.name in expandedTables
+                    ? Boolean(expandedTables[table.name])
+                    : isCustomDataset;
                 return (
                   <div
                     key={table.name}

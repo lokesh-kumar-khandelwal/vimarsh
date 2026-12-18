@@ -51,6 +51,7 @@ export interface ColumnSchema {
   isPrimaryKey: boolean;
   description: string;
   isSensitive: boolean;
+  displayName?: string;
   enumValues?: readonly string[];
   isFreeFormText?: boolean;
   foreignKey?: {
@@ -83,14 +84,154 @@ export interface GlossaryEntry {
   formulaOrRule: string;
 }
 
+export type DatasetId = string;
+
+export type SqlBindValue = string | number | null;
+
+export type WorkerMode = 'IDLE' | 'SETUP_IMPORT' | 'READ_ONLY';
+
+export interface SensitiveColumnMetadata {
+  table: string;
+  column: string;
+  reason?: string;
+}
+
+export interface DatasetRelationship {
+  leftTable: string;
+  leftColumn: string;
+  rightTable: string;
+  rightColumn: string;
+  description?: string;
+}
+
+export interface SemanticProfile {
+  datasetId: DatasetId;
+  tableDescriptions: Record<string, string>;
+  columnDescriptions: Record<string, string>;
+  displayNames: Record<string, string>;
+  enumValues: Record<string, readonly string[]>;
+  freeFormColumns: readonly string[];
+  sensitiveColumns: readonly string[];
+  sensitiveColumnMetadata?: SensitiveColumnMetadata[];
+  joinHints: JoinHint[];
+  glossary: GlossaryEntry[];
+  relationships?: DatasetRelationship[];
+  updatedAt: string;
+}
+
+export interface DatasetColumnMetadata {
+  name: string;
+  originalName: string;
+  displayName: string;
+  type: 'TEXT' | 'INTEGER' | 'REAL' | 'NUMERIC' | 'BLOB';
+  notNull: boolean;
+  isPrimaryKey: boolean;
+  isSensitive: boolean;
+  description?: string;
+}
+
+export interface DatasetTableMetadata {
+  name: string;
+  originalName: string;
+  rowCount: number;
+  columns: DatasetColumnMetadata[];
+}
+
+export interface DatasetSchemaMetadata {
+  tables: DatasetTableMetadata[];
+  relationships: DatasetRelationship[];
+}
+
+export type DatasetSourceType = 'demo' | 'csv' | 'xlsx';
+
+export interface DatasetRecord {
+  id: DatasetId;
+  name: string;
+  source: DatasetSourceType;
+  fileName?: string;
+  sheetName?: string;
+  rowCount: number;
+  columnCount: number;
+  tableCount: number;
+  schemaMetadata: DatasetSchemaMetadata;
+  semanticProfile: SemanticProfile;
+  createdAt: string;
+  updatedAt: string;
+  snapshotByteLength?: number;
+}
+
+export interface DatasetCatalog {
+  activeDatasetId: DatasetId;
+  datasets: DatasetRecord[];
+  updatedAt: string;
+}
+
+export interface DatasetTableColumnInput {
+  name: string;
+  type: 'TEXT' | 'INTEGER' | 'REAL' | 'NUMERIC' | 'BLOB';
+  notNull?: boolean;
+  isPrimaryKey?: boolean;
+}
+
+export interface DatasetTableInput {
+  name: string;
+  columns: DatasetTableColumnInput[];
+  rows: SqlBindValue[][];
+}
+
+export type DashboardFilterType = 'date_range' | 'category' | 'search' | 'numeric_range';
+
+export interface DashboardFilterDefinition {
+  id: string;
+  label: string;
+  type: DashboardFilterType;
+  column?: string;
+  table?: string;
+}
+
+export interface DashboardFilterBinding {
+  filterId: string;
+  placeholderIndex: number;
+  operator: '=' | 'IN' | '>=' | '<=' | 'LIKE';
+}
+
+export interface DashboardWidgetConfig {
+  id: string;
+  title: string;
+  chartType: 'kpi' | 'bar' | 'line' | 'pie' | 'table';
+  sql: string;
+  parameterizedSql?: string;
+  filterBindings?: DashboardFilterBinding[];
+  layout: {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  };
+}
+
+export interface SavedDashboardRecord {
+  id: string;
+  datasetId: DatasetId;
+  name: string;
+  widgets: DashboardWidgetConfig[];
+  filters: DashboardFilterDefinition[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SchemaContext {
   dialect: 'SQLite';
+  datasetId?: DatasetId;
   tables: TableSchema[];
   joinHints: JoinHint[];
   enumValues: Record<string, readonly string[]>;
   freeFormColumns: readonly string[];
   glossary: GlossaryEntry[];
   sensitiveColumns: readonly string[];
+  sensitiveColumnNames?: readonly string[];
+  displayNames?: Record<string, string>;
+  semanticProfile?: SemanticProfile;
   pragmaQueryOnly: boolean;
   pragmaForeignKeys: boolean;
 }
@@ -139,6 +280,7 @@ export interface SqlStaticValidationSuccess {
   validatedSql: ValidatedSql;
   tablesUsed: string[];
   limitValue: number;
+  placeholderCount?: number;
   steps: ValidationStepTrace[];
 }
 
@@ -158,6 +300,7 @@ export interface SqlFullValidationResult {
   validatedSql?: ValidatedSql;
   tablesUsed: string[];
   limitValue?: number;
+  placeholderCount?: number;
   failedStep?: ValidationStepNumber;
   error?: string;
   steps: ValidationStepTrace[];
@@ -192,7 +335,10 @@ export type WorkerRequestType =
   | 'RESET'
   | 'GET_SCHEMA_CONTEXT'
   | 'DRY_RUN'
-  | 'EXECUTE';
+  | 'EXECUTE'
+  | 'LOAD_DATASET_SNAPSHOT'
+  | 'IMPORT_DATASET_TABLES'
+  | 'EXPORT_SNAPSHOT';
 
 export interface WorkerRequest {
   requestId: string;
@@ -201,12 +347,30 @@ export interface WorkerRequest {
   payload?: {
     nowIsoLocal?: string;
     sql?: ValidatedSql;
+    params?: SqlBindValue[];
+    datasetId?: DatasetId;
+    snapshot?: Uint8Array;
+    tables?: DatasetTableInput[];
+    semanticProfile?: SemanticProfile;
   };
 }
 
 export interface InitSuccessPayload {
   seedReport: SeedReport;
   schemaContext: SchemaContext;
+  datasetId?: DatasetId;
+  mode?: WorkerMode;
+}
+
+export interface DatasetLoadSuccessPayload {
+  datasetId: DatasetId;
+  schemaContext: SchemaContext;
+  mode: WorkerMode;
+}
+
+export interface SnapshotExportPayload {
+  datasetId: DatasetId;
+  snapshot: Uint8Array;
 }
 
 export interface WorkerSuccessResponse {

@@ -6,6 +6,7 @@ import {
   EngineDiagnosticsPanel,
 } from './components/ClarificationEngineWorkspace';
 import { ContextInspector } from './components/ContextInspector';
+import { DatasetManagerPanel } from './components/datasets/DatasetManagerPanel';
 import { EvaluationPanel } from './components/EvaluationPanel';
 import {
   AppHeader,
@@ -18,6 +19,7 @@ import { SelfTestsPanel } from './components/SelfTestsPanel';
 import { Sidebar } from './components/Sidebar';
 import { ValidatorPlayground } from './components/ValidatorPlayground';
 import type { WorkspaceExternalAction } from './components/workspace/workspaceConstants';
+import { DEMO_DATASET_ID } from './engine/context';
 import { dbClient } from './engine/dbClient';
 import { getConnectionState, subscribeKeyStore } from './engine/keyStore';
 import { getQueryHistory, subscribeQueryHistory } from './engine/queryHistory';
@@ -34,6 +36,7 @@ export function App() {
   );
   const [showQueryHistory, setShowQueryHistory] = useState<boolean>(false);
   const [showDataReference, setShowDataReference] = useState<boolean>(false);
+  const [showDatasets, setShowDatasets] = useState<boolean>(false);
   const [askExternalAction, setAskExternalAction] =
     useState<WorkspaceExternalAction | null>(null);
 
@@ -43,13 +46,28 @@ export function App() {
 
   const {
     isLoading,
+    isSwitchingDataset,
     errorMessage,
+    storageWarning,
+    storageError,
     seedReport,
     schemaContext,
+    datasets,
+    activeDatasetId,
+    activeDataset,
     testResults,
     initializeOrResetWorker,
     handleRerunSelfTests,
+    switchDataset,
+    importDataset,
+    deleteDataset,
+    clearStorageError,
   } = useDatabaseLifecycle();
+
+  const isCustomDataset = activeDatasetId !== DEMO_DATASET_ID;
+  const activeDatasetName =
+    activeDataset?.name ??
+    (isCustomDataset ? activeDatasetId : 'E-Commerce Demo');
 
   useEffect(() => {
     document.documentElement.classList.add('dark');
@@ -86,6 +104,7 @@ export function App() {
     setWorkspaceArea('ask');
     setShowQueryHistory(false);
     setShowDataReference(false);
+    setShowDatasets(false);
     setIsMobileNavOpen(false);
     setAskExternalAction((prev) => ({
       type: 'focus_ask',
@@ -97,6 +116,7 @@ export function App() {
     setWorkspaceArea('ask');
     setIsMobileNavOpen(false);
     setShowDataReference(false);
+    setShowDatasets(false);
     setShowQueryHistory((prev) => !prev);
   };
 
@@ -104,7 +124,16 @@ export function App() {
     setWorkspaceArea('ask');
     setIsMobileNavOpen(false);
     setShowQueryHistory(false);
+    setShowDatasets(false);
     setShowDataReference((prev) => !prev);
+  };
+
+  const toggleDatasets = () => {
+    setWorkspaceArea('ask');
+    setIsMobileNavOpen(false);
+    setShowQueryHistory(false);
+    setShowDataReference(false);
+    setShowDatasets((prev) => !prev);
   };
 
   const triggerAskAction = (
@@ -150,6 +179,7 @@ export function App() {
           if (area === 'ask') {
             setShowQueryHistory(false);
             setShowDataReference(false);
+            setShowDatasets(false);
           }
           setIsMobileNavOpen(false);
         }}
@@ -173,6 +203,10 @@ export function App() {
             onTriggerAskAction={triggerAskAction}
             showQueryHistory={showQueryHistory}
             showDataReference={showDataReference}
+            showDatasets={showDatasets}
+            datasetCount={datasets.length}
+            activeDatasetName={activeDatasetName}
+            onToggleDatasets={toggleDatasets}
             historyCount={historyCount}
             tableCount={schemaContext?.tables.length ?? 5}
             isLoading={isLoading}
@@ -194,6 +228,10 @@ export function App() {
               onTriggerAskAction={triggerAskAction}
               showQueryHistory={showQueryHistory}
               showDataReference={showDataReference}
+              showDatasets={showDatasets}
+              datasetCount={datasets.length}
+              activeDatasetName={activeDatasetName}
+              onToggleDatasets={toggleDatasets}
               historyCount={historyCount}
               tableCount={schemaContext?.tables.length ?? 5}
               isLoading={isLoading}
@@ -234,20 +272,71 @@ export function App() {
             </section>
           )}
 
+          {/* IndexedDB Storage Alerts when Dataset Manager panel is collapsed */}
+          {!showDatasets && storageError && (
+            <section
+              role="alert"
+              data-testid="global-storage-error-banner"
+              className="max-w-4xl mx-auto rounded-none border border-[#f87171]/60 bg-[#f87171]/10 px-4 py-3 flex items-start justify-between gap-3 text-xs text-[#f87171]"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="break-words">{storageError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={clearStorageError}
+                className="font-mono uppercase tracking-wider underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </section>
+          )}
+
+          {!showDatasets && storageWarning && (
+            <section
+              role="status"
+              data-testid="global-storage-warning-banner"
+              className="max-w-4xl mx-auto rounded-none border border-[#fbbf24]/40 bg-[#fbbf24]/[0.06] px-4 py-2.5 flex items-start gap-2 text-xs text-[#fbbf24]"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{storageWarning}</span>
+            </section>
+          )}
+
           {workspaceArea === 'ask' ? (
-            <ClarificationEngineWorkspace
-              schemaContext={schemaContext}
-              dbClient={dbClient}
-              connectionState={connectionState}
-              onConnectionStateChange={setConnectionState}
-              isLoadingDb={isLoading}
-              onResetDatabase={() => void initializeOrResetWorker(true)}
-              externalAction={askExternalAction}
-              showQueryHistory={showQueryHistory}
-              onToggleQueryHistory={toggleQueryHistory}
-              showDataReference={showDataReference}
-              onToggleDataReference={toggleDataReference}
-            />
+            showDatasets ? (
+              <div className="max-w-4xl mx-auto w-full space-y-6">
+                <DatasetManagerPanel
+                  datasets={datasets}
+                  activeDatasetId={activeDatasetId}
+                  isBusy={isLoading || isSwitchingDataset}
+                  storageWarning={storageWarning}
+                  storageError={storageError}
+                  onDismissStorageError={clearStorageError}
+                  onSwitchDataset={switchDataset}
+                  onImportDataset={importDataset}
+                  onDeleteDataset={deleteDataset}
+                  onClose={() => setShowDatasets(false)}
+                />
+              </div>
+            ) : (
+              <ClarificationEngineWorkspace
+                schemaContext={schemaContext}
+                dbClient={dbClient}
+                connectionState={connectionState}
+                onConnectionStateChange={setConnectionState}
+                isLoadingDb={isLoading || isSwitchingDataset}
+                onResetDatabase={() => void initializeOrResetWorker(true)}
+                externalAction={askExternalAction}
+                showQueryHistory={showQueryHistory}
+                onToggleQueryHistory={toggleQueryHistory}
+                showDataReference={showDataReference}
+                onToggleDataReference={toggleDataReference}
+                activeDatasetName={activeDatasetName}
+                isCustomDataset={isCustomDataset}
+              />
+            )
           ) : (
             <div className="max-w-5xl mx-auto w-full space-y-6">
               {/* Optional API Key connection panel inside Developer Tools when toggled or needed for Evaluation */}
@@ -292,9 +381,11 @@ export function App() {
               ) : devToolTab === 'schema' ? (
                 <Sidebar
                   schemaContext={schemaContext}
-                  isLoading={isLoading}
+                  isLoading={isLoading || isSwitchingDataset}
                   onResetDatabase={() => void initializeOrResetWorker(true)}
                   showResetControl={true}
+                  activeDatasetName={activeDatasetName}
+                  isCustomDataset={isCustomDataset}
                 />
               ) : (
                 <EngineDiagnosticsPanel

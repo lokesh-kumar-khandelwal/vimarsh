@@ -1,30 +1,42 @@
 /**
  * SQLite Web Worker (/src/engine/dbWorker.ts)
  *
- * Runs sql.js inside a dedicated Web Worker.
+ * Runs sql.js inside a dedicated Web Worker with strict separation between:
+ * - MODE A (`SETUP_IMPORT`): internal authorized dataset seeding, table import, or snapshot load.
+ * - MODE B (`READ_ONLY`): analytical schema reads, dry runs, parameterized query execution, and snapshot export.
+ *
  * Initializes sql.js with locateFile pointing to:
  *   https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.15.2/<file>
  * with automatic fallback to local /<file> (/public/sql-wasm.wasm).
  *
- * Stage 2 capabilities:
- * - INIT / RESET: runs connection setup order, deterministic seed, trusted seed validation,
- *   schema loading, and sets PRAGMA query_only = ON.
- * - GET_SCHEMA_CONTEXT: returns the loaded SchemaContext.
- * - DRY_RUN (Step 9): runs EXPLAIN QUERY PLAN on ValidatedSql.
- * - EXECUTE (Step 10): steps at most 1000 rows on ValidatedSql without editing SQL text.
+ * Every analytical query verifies `workerMode === 'READ_ONLY'` and `PRAGMA query_only === 1`.
  */
 
 import initSqlJs, { type Database, type SqlJsStatic } from 'sql.js';
 import { getSqlWasmCdnUrl, getSqlWasmFallbackUrl } from '../config';
 import type {
+  DatasetId,
+  DatasetLoadSuccessPayload,
+  DatasetTableInput,
   DryRunResult,
   InitSuccessPayload,
   QueryExecutionResult,
   SchemaContext,
+  SemanticProfile,
+  SnapshotExportPayload,
+  SqlBindValue,
   ValidatedSql,
+  WorkerMode,
   WorkerRequest,
   WorkerResponse,
 } from '../types';
+import { DEMO_DATASET_ID } from './context';
+import {
+  assertDatabaseReadOnly,
+  importDatasetTablesIntoNewDb,
+  loadDatasetSnapshotIntoNewDb,
+  lockDatabaseReadOnly,
+} from './datasetEngine';
 import { parseLocalYMD } from './dateHelpers';
 import { loadSchemaContextFromDb } from './schemaLoader';
 import { createAndSeedDatabase } from './seedDatabase';
@@ -34,6 +46,9 @@ let sqlEngine: SqlJsStatic | null = null;
 let wasmSourceUsed: 'cdn' | 'public-fallback' = 'cdn';
 let activeDb: Database | null = null;
 let cachedInitPayload: InitSuccessPayload | null = null;
+let workerMode: WorkerMode = 'IDLE';
+let activeDatasetId: DatasetId = DEMO_DATASET_ID;
+let activeSemanticProfile: SemanticProfile | undefined = undefined;
 
 async function ensureSqlEngine(): Promise<{
   SQL: SqlJsStatic;
@@ -52,7 +67,6 @@ async function ensureSqlEngine(): Promise<{
     return { SQL, wasmSource: 'cdn' };
   } catch (cdnErr) {
     try {
-      // Fallback to /sql-wasm.wasm in /public
       const SQL = await initSqlJs({
         locateFile: (file: string) => getSqlWasmFallbackUrl(file),
       });
@@ -79,50 +93,212 @@ function resolveNowDate(nowIsoLocal?: string): Date {
   return new Date();
 }
 
+function safeCloseDb(db: Database | null): void {
+  if (!db) return;
+  try {
+    db.close();
+  } catch {
+    // ignore close errors on old instance
+  }
+}
+
+function requireReadOnlyDb(): Database {
+  if (!activeDb) {
+    throw new Error('Database is not initialized. Call init() first.');
+  }
+  if (workerMode !== 'READ_ONLY') {
+    throw new Error(
+      `Read-only safety violation: analytical operation refused while worker is in '${workerMode}' mode.`
+    );
+  }
+  assertDatabaseReadOnly(activeDb);
+  return activeDb;
+}
+
+/**
+ * MODE A: Initialize or reset the built-in e-commerce demo dataset.
+ */
 async function handleInitOrReset(nowIsoLocal?: string): Promise<InitSuccessPayload> {
   const { SQL, wasmSource } = await ensureSqlEngine();
-  if (activeDb) {
-    try {
-      activeDb.close();
-    } catch {
-      // ignore close errors on old instance
+  workerMode = 'SETUP_IMPORT';
+
+  try {
+    const now = resolveNowDate(nowIsoLocal);
+    const { db, initPayload } = createAndSeedDatabase(SQL, now, wasmSource);
+    lockDatabaseReadOnly(db);
+
+    const oldDb = activeDb;
+    activeDb = db;
+    activeDatasetId = DEMO_DATASET_ID;
+    activeSemanticProfile = undefined;
+
+    const enrichedPayload: InitSuccessPayload = {
+      ...initPayload,
+      datasetId: DEMO_DATASET_ID,
+      mode: 'READ_ONLY',
+      schemaContext: {
+        ...initPayload.schemaContext,
+        datasetId: DEMO_DATASET_ID,
+        pragmaQueryOnly: true,
+      },
+    };
+    cachedInitPayload = enrichedPayload;
+    workerMode = 'READ_ONLY';
+    safeCloseDb(oldDb);
+    return enrichedPayload;
+  } catch (err) {
+    if (activeDb) {
+      lockDatabaseReadOnly(activeDb);
+      workerMode = 'READ_ONLY';
+    } else {
+      workerMode = 'IDLE';
     }
-    activeDb = null;
+    throw err;
   }
-  cachedInitPayload = null;
-
-  const now = resolveNowDate(nowIsoLocal);
-  const { db, initPayload } = createAndSeedDatabase(SQL, now, wasmSource);
-  activeDb = db;
-  cachedInitPayload = initPayload;
-  return initPayload;
 }
 
+/**
+ * MODE A: Atomically import authorized dataset tables into a fresh SQLite DB,
+ * lock it to read-only, and swap it in without disturbing the prior DB on failure.
+ */
+async function handleImportDatasetTables(
+  datasetId?: DatasetId,
+  tables?: DatasetTableInput[],
+  semanticProfile?: SemanticProfile
+): Promise<DatasetLoadSuccessPayload> {
+  if (!datasetId) {
+    throw new Error('IMPORT_DATASET_TABLES requires a datasetId.');
+  }
+  if (!tables || tables.length === 0) {
+    throw new Error('IMPORT_DATASET_TABLES requires at least one table.');
+  }
+
+  const { SQL } = await ensureSqlEngine();
+  const previousMode = workerMode;
+  workerMode = 'SETUP_IMPORT';
+
+  try {
+    const imported = importDatasetTablesIntoNewDb(SQL, datasetId, tables, semanticProfile);
+    const oldDb = activeDb;
+
+    activeDb = imported.db;
+    activeDatasetId = imported.datasetId;
+    activeSemanticProfile = semanticProfile
+      ? { ...semanticProfile, datasetId: imported.datasetId }
+      : undefined;
+    workerMode = 'READ_ONLY';
+    safeCloseDb(oldDb);
+
+    return {
+      datasetId: imported.datasetId,
+      schemaContext: imported.schemaContext,
+      mode: 'READ_ONLY',
+    };
+  } catch (err) {
+    if (activeDb && previousMode === 'READ_ONLY') {
+      lockDatabaseReadOnly(activeDb);
+      workerMode = 'READ_ONLY';
+    } else {
+      workerMode = activeDb ? 'READ_ONLY' : 'IDLE';
+    }
+    throw err;
+  }
+}
+
+/**
+ * MODE A: Load a persisted SQLite binary snapshot into a fresh SQLite DB,
+ * lock it to read-only, and swap it in without disturbing the prior DB on failure.
+ */
+async function handleLoadDatasetSnapshot(
+  datasetId?: DatasetId,
+  snapshot?: Uint8Array,
+  semanticProfile?: SemanticProfile
+): Promise<DatasetLoadSuccessPayload> {
+  if (!datasetId) {
+    throw new Error('LOAD_DATASET_SNAPSHOT requires a datasetId.');
+  }
+  if (!snapshot || !(snapshot instanceof Uint8Array) || snapshot.byteLength === 0) {
+    throw new Error('LOAD_DATASET_SNAPSHOT requires a non-empty Uint8Array snapshot.');
+  }
+
+  const { SQL } = await ensureSqlEngine();
+  const previousMode = workerMode;
+  workerMode = 'SETUP_IMPORT';
+
+  try {
+    const loaded = loadDatasetSnapshotIntoNewDb(SQL, datasetId, snapshot, semanticProfile);
+    const oldDb = activeDb;
+
+    activeDb = loaded.db;
+    activeDatasetId = loaded.datasetId;
+    activeSemanticProfile = semanticProfile
+      ? { ...semanticProfile, datasetId: loaded.datasetId }
+      : undefined;
+    workerMode = 'READ_ONLY';
+    safeCloseDb(oldDb);
+
+    return {
+      datasetId: loaded.datasetId,
+      schemaContext: loaded.schemaContext,
+      mode: 'READ_ONLY',
+    };
+  } catch (err) {
+    if (activeDb && previousMode === 'READ_ONLY') {
+      lockDatabaseReadOnly(activeDb);
+      workerMode = 'READ_ONLY';
+    } else {
+      workerMode = activeDb ? 'READ_ONLY' : 'IDLE';
+    }
+    throw err;
+  }
+}
+
+/**
+ * MODE B: Read-only schema introspection scoped to the active dataset.
+ */
 function handleGetSchemaContext(): SchemaContext {
-  if (!activeDb || !cachedInitPayload) {
+  const db = requireReadOnlyDb();
+  if (activeDatasetId === DEMO_DATASET_ID && !activeSemanticProfile && !cachedInitPayload) {
     throw new Error('Database is not initialized. Call init() first.');
   }
-  return loadSchemaContextFromDb(activeDb);
+  return loadSchemaContextFromDb(db, {
+    datasetId: activeDatasetId,
+    semanticProfile: activeSemanticProfile,
+  });
 }
 
-function handleDryRun(sql?: ValidatedSql): DryRunResult {
-  if (!activeDb || !cachedInitPayload) {
-    throw new Error('Database is not initialized. Call init() first.');
-  }
+/**
+ * MODE B: Read-only dry run (EXPLAIN QUERY PLAN) with optional positional bind params.
+ */
+function handleDryRun(sql?: ValidatedSql, params?: SqlBindValue[]): DryRunResult {
+  const db = requireReadOnlyDb();
   if (!sql) {
     throw new Error('DRY_RUN requires a ValidatedSql payload.');
   }
-  return runDryRunOnDb(activeDb, sql);
+  return runDryRunOnDb(db, sql, params, { requireReadOnly: true });
 }
 
-function handleExecute(sql?: ValidatedSql): QueryExecutionResult {
-  if (!activeDb || !cachedInitPayload) {
-    throw new Error('Database is not initialized. Call init() first.');
-  }
+/**
+ * MODE B: Read-only analytical execution with 1000-row cap and optional positional bind params.
+ */
+function handleExecute(sql?: ValidatedSql, params?: SqlBindValue[]): QueryExecutionResult {
+  const db = requireReadOnlyDb();
   if (!sql) {
     throw new Error('EXECUTE requires a ValidatedSql payload.');
   }
-  return runExecuteOnDb(activeDb, sql);
+  return runExecuteOnDb(db, sql, params, { requireReadOnly: true });
+}
+
+/**
+ * MODE B: Export the active SQLite database bytes for IndexedDB persistence.
+ */
+function handleExportSnapshot(): SnapshotExportPayload {
+  const db = requireReadOnlyDb();
+  const snapshot = db.export();
+  return {
+    datasetId: activeDatasetId,
+    snapshot,
+  };
 }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
@@ -149,6 +325,53 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         break;
       }
 
+      case 'IMPORT_DATASET_TABLES': {
+        const importData = await handleImportDatasetTables(
+          payload?.datasetId,
+          payload?.tables,
+          payload?.semanticProfile
+        );
+        const res: WorkerResponse = {
+          requestId,
+          epoch,
+          ok: true,
+          type,
+          data: importData,
+        };
+        self.postMessage(res);
+        break;
+      }
+
+      case 'LOAD_DATASET_SNAPSHOT': {
+        const loadData = await handleLoadDatasetSnapshot(
+          payload?.datasetId,
+          payload?.snapshot,
+          payload?.semanticProfile
+        );
+        const res: WorkerResponse = {
+          requestId,
+          epoch,
+          ok: true,
+          type,
+          data: loadData,
+        };
+        self.postMessage(res);
+        break;
+      }
+
+      case 'EXPORT_SNAPSHOT': {
+        const snapshotData = handleExportSnapshot();
+        const res: WorkerResponse = {
+          requestId,
+          epoch,
+          ok: true,
+          type,
+          data: snapshotData,
+        };
+        self.postMessage(res);
+        break;
+      }
+
       case 'GET_SCHEMA_CONTEXT': {
         const schema = handleGetSchemaContext();
         const res: WorkerResponse = {
@@ -163,7 +386,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       }
 
       case 'DRY_RUN': {
-        const dryRunData = handleDryRun(payload?.sql);
+        const dryRunData = handleDryRun(payload?.sql, payload?.params);
         const res: WorkerResponse = {
           requestId,
           epoch,
@@ -176,7 +399,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       }
 
       case 'EXECUTE': {
-        const execData = handleExecute(payload?.sql);
+        const execData = handleExecute(payload?.sql, payload?.params);
         const res: WorkerResponse = {
           requestId,
           epoch,

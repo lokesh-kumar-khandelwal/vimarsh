@@ -41,6 +41,8 @@ interface ClarificationEngineWorkspaceProps {
   onToggleQueryHistory: () => void;
   showDataReference: boolean;
   onToggleDataReference: () => void;
+  activeDatasetName?: string;
+  isCustomDataset?: boolean;
 }
 
 export const ClarificationEngineWorkspace: React.FC<
@@ -57,6 +59,8 @@ export const ClarificationEngineWorkspace: React.FC<
   onToggleQueryHistory,
   showDataReference,
   onToggleDataReference,
+  activeDatasetName,
+  isCustomDataset = false,
 }) => {
   const [sessionState, setSessionState] = useState<SessionState>(() =>
     sessionStore.getState()
@@ -284,6 +288,17 @@ export const ClarificationEngineWorkspace: React.FC<
         <p className="text-[11px] font-mono text-[#e4e4e7]/50 uppercase tracking-wider">
           Ask a question &rarr; clarify if needed &rarr; review your results.
         </p>
+        {isCustomDataset && (
+          <p
+            role="status"
+            data-testid="custom-dataset-active-notice"
+            className="text-xs font-mono text-[#38bdf8] border-l-2 border-[#38bdf8] pl-3 py-1 bg-[#38bdf8]/[0.05]"
+          >
+            Active dataset: {activeDatasetName ?? 'Custom dataset'}. Schema loading, Step 7
+            sensitive-column blocking, and read-only SQL execution are active. General
+            natural-language prompt adaptation for custom datasets is planned for Gate 4.
+          </p>
+        )}
       </header>
 
       {/* API-Key Connection Setup / Status Bar */}
@@ -345,6 +360,8 @@ export const ClarificationEngineWorkspace: React.FC<
             onResetDatabase={onResetDatabase}
             showResetControl={false}
             onClose={onToggleDataReference}
+            activeDatasetName={activeDatasetName}
+            isCustomDataset={isCustomDataset}
           />
         </div>
       )}

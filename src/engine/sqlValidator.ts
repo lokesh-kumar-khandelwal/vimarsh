@@ -1,13 +1,15 @@
 import { Parser } from 'node-sql-parser/build/sqlite';
 import type {
   SchemaContext,
+  SqlBindValue,
   SqlFullValidationResult,
   SqlStaticValidationResult,
+  SqlStaticValidationSuccess,
   ValidatedSql,
   ValidationStepNumber,
   ValidationStepTrace,
 } from '../types';
-import { isSensitiveIdentifier } from './context';
+import { buildSensitiveMatcher } from './context';
 import type { DbClient } from './dbClient';
 
 export const ALLOWED_SQL_FUNCTIONS: ReadonlySet<string> = new Set([
@@ -54,7 +56,7 @@ const STEP_NAMES: Record<ValidationStepNumber, string> = {
   4: 'Step 4: Top-Level LIMIT Required (1..1000)',
   5: 'Step 5: Strict Function Allowlist & CASE/CAST Check',
   6: 'Step 6: Schema Table/Column Resolution & Max 6 Joined Tables',
-  7: 'Step 7: Designated Sensitive Column Prohibition (customers.email)',
+  7: 'Step 7: Designated Sensitive Column Prohibition',
   8: 'Step 8: Whole-Token Write/DDL/PRAGMA/sqlite_ Defense-in-Depth Filter',
   9: 'Step 9: SQLite EXPLAIN QUERY PLAN Dry Run',
 };
@@ -98,6 +100,7 @@ interface LexicalAnalysis {
   nonEmptyStatementChunks: string[];
   wholeWordTokensUpper: string[];
   identifierTokensRaw: string[];
+  placeholderCount: number;
 }
 
 function analyzeSqlLexically(rawSql: string): LexicalAnalysis {
@@ -108,6 +111,7 @@ function analyzeSqlLexically(rawSql: string): LexicalAnalysis {
   const nonEmptyStatementChunks: string[] = [];
   const wholeWordTokensUpper: string[] = [];
   const identifierTokensRaw: string[] = [];
+  let placeholderCount = 0;
 
   while (i < n) {
     const ch = rawSql[i];
@@ -142,6 +146,7 @@ function analyzeSqlLexically(rawSql: string): LexicalAnalysis {
           nonEmptyStatementChunks: [],
           wholeWordTokensUpper: [],
           identifierTokensRaw: [],
+          placeholderCount: 0,
         };
       }
       parserChars += ' ';
@@ -176,6 +181,7 @@ function analyzeSqlLexically(rawSql: string): LexicalAnalysis {
           nonEmptyStatementChunks: [],
           wholeWordTokensUpper: [],
           identifierTokensRaw: [],
+          placeholderCount: 0,
         };
       }
       parserChars += lit;
@@ -209,6 +215,7 @@ function analyzeSqlLexically(rawSql: string): LexicalAnalysis {
           nonEmptyStatementChunks: [],
           wholeWordTokensUpper: [],
           identifierTokensRaw: [],
+          placeholderCount: 0,
         };
       }
       identifierTokensRaw.push(ident);
@@ -241,6 +248,7 @@ function analyzeSqlLexically(rawSql: string): LexicalAnalysis {
           nonEmptyStatementChunks: [],
           wholeWordTokensUpper: [],
           identifierTokensRaw: [],
+          placeholderCount: 0,
         };
       }
       identifierTokensRaw.push(ident);
@@ -273,6 +281,7 @@ function analyzeSqlLexically(rawSql: string): LexicalAnalysis {
           nonEmptyStatementChunks: [],
           wholeWordTokensUpper: [],
           identifierTokensRaw: [],
+          placeholderCount: 0,
         };
       }
       identifierTokensRaw.push(ident);
@@ -309,6 +318,10 @@ function analyzeSqlLexically(rawSql: string): LexicalAnalysis {
       continue;
     }
 
+    if (ch === '?') {
+      placeholderCount += 1;
+    }
+
     parserChars += ch;
     currentChunk += ch;
     i++;
@@ -324,6 +337,7 @@ function analyzeSqlLexically(rawSql: string): LexicalAnalysis {
     nonEmptyStatementChunks,
     wholeWordTokensUpper,
     identifierTokensRaw,
+    placeholderCount,
   };
 }
 
@@ -923,10 +937,31 @@ function checkStep6SchemaAndJoins(
   };
 }
 
+function collectAliasToBaseTableMap(rootAst: AstNode): Map<string, string> {
+  const aliasMap = new Map<string, string>();
+  walkAst(rootAst, (node) => {
+    if (Array.isArray(node.from)) {
+      for (const fromItem of node.from) {
+        if (fromItem && typeof fromItem.table === 'string' && typeof fromItem.as === 'string') {
+          aliasMap.set(normalizeIdentifier(fromItem.as), normalizeIdentifier(fromItem.table));
+        }
+      }
+    }
+  });
+  return aliasMap;
+}
+
 function checkStep7SensitiveIdentifiers(
   rootAst: AstNode,
-  lexicalIdentifierTokens: string[]
-): { ok: true } | { ok: false; error: string } {
+  lexicalIdentifierTokens: string[],
+  schemaContext: SchemaContext
+): { ok: true; label: string; isEmpty: boolean } | { ok: false; error: string } {
+  const matcher = buildSensitiveMatcher(schemaContext);
+  if (matcher.isEmpty) {
+    return { ok: true, label: '', isEmpty: true };
+  }
+
+  const aliasToTable = collectAliasToBaseTableMap(rootAst);
   let offending: string | null = null;
 
   walkAst(rootAst, (node) => {
@@ -935,11 +970,16 @@ function checkStep7SensitiveIdentifiers(
     if (node.type === 'column_ref') {
       const col = String(node.column ?? '');
       const tbl = node.table ? String(node.table) : '';
-      if (isSensitiveIdentifier(col) || (tbl && isSensitiveIdentifier(`${tbl}.${col}`))) {
+      const resolvedTbl = tbl ? aliasToTable.get(normalizeIdentifier(tbl)) ?? tbl : '';
+      if (
+        matcher.matchesIdentifier(col) ||
+        (tbl && matcher.matchesQualified(tbl, col)) ||
+        (resolvedTbl && matcher.matchesQualified(resolvedTbl, col))
+      ) {
         offending = tbl ? `${tbl}.${col}` : col;
         return;
       }
-      if (tbl && isSensitiveIdentifier(tbl)) {
+      if (tbl && (matcher.matchesIdentifier(tbl) || matcher.matchesIdentifier(resolvedTbl))) {
         offending = tbl;
         return;
       }
@@ -947,18 +987,18 @@ function checkStep7SensitiveIdentifiers(
 
     if (node.type === 'double_quote_string') {
       const val = String(node.value ?? '');
-      if (isSensitiveIdentifier(val)) {
+      if (matcher.matchesIdentifier(val)) {
         offending = `"${val}"`;
         return;
       }
     }
 
-    if (typeof node.as === 'string' && isSensitiveIdentifier(node.as)) {
+    if (typeof node.as === 'string' && matcher.matchesIdentifier(node.as)) {
       offending = `AS ${node.as}`;
       return;
     }
 
-    if (typeof node.table === 'string' && isSensitiveIdentifier(node.table)) {
+    if (typeof node.table === 'string' && matcher.matchesIdentifier(node.table)) {
       offending = node.table;
       return;
     }
@@ -967,14 +1007,14 @@ function checkStep7SensitiveIdentifiers(
       for (const cte of node.with) {
         const cteName =
           typeof cte?.name === 'string' ? cte.name : String(cte?.name?.value ?? '');
-        if (isSensitiveIdentifier(cteName)) {
+        if (matcher.matchesIdentifier(cteName)) {
           offending = cteName;
           return;
         }
         if (Array.isArray(cte?.columns)) {
           for (const c of cte.columns) {
             const cName = typeof c === 'string' ? c : String(c?.column ?? c?.value ?? '');
-            if (isSensitiveIdentifier(cName)) {
+            if (matcher.matchesIdentifier(cName)) {
               offending = cName;
               return;
             }
@@ -987,20 +1027,20 @@ function checkStep7SensitiveIdentifiers(
   if (offending) {
     return {
       ok: false,
-      error: `Step 7: Access to designated sensitive column '${offending}' (customers.email) is prohibited.`,
+      error: `Step 7: Access to designated sensitive column '${offending}' (${matcher.displayLabel}) is prohibited.`,
     };
   }
 
   for (const rawIdent of lexicalIdentifierTokens) {
-    if (isSensitiveIdentifier(rawIdent)) {
+    if (matcher.matchesIdentifier(rawIdent)) {
       return {
         ok: false,
-        error: `Step 7: Access to designated sensitive column '${rawIdent}' (customers.email) is prohibited.`,
+        error: `Step 7: Access to designated sensitive column '${rawIdent}' (${matcher.displayLabel}) is prohibited.`,
       };
     }
   }
 
-  return { ok: true };
+  return { ok: true, label: matcher.displayLabel, isEmpty: false };
 }
 
 function checkStep8WholeTokens(
@@ -1202,7 +1242,11 @@ export function validateSqlStatic(
 
   const step6Res = checkStep6SchemaAndJoins(rootAst, schemaContext);
   if (!step6Res.ok) {
-    const step7Check = checkStep7SensitiveIdentifiers(rootAst, lex.identifierTokensRaw);
+    const step7Check = checkStep7SensitiveIdentifiers(
+      rootAst,
+      lex.identifierTokensRaw,
+      schemaContext
+    );
     if (!step7Check.ok) {
       markStep(steps, 6, 'passed', 'Table scope inspected prior to sensitive identifier rejection.');
       markStep(steps, 7, 'failed', step7Check.error);
@@ -1229,7 +1273,11 @@ export function validateSqlStatic(
     `All tables (${step6Res.tablesUsed.join(', ') || 'none'}) and columns resolved against schema metadata.`
   );
 
-  const step7Res = checkStep7SensitiveIdentifiers(rootAst, lex.identifierTokensRaw);
+  const step7Res = checkStep7SensitiveIdentifiers(
+    rootAst,
+    lex.identifierTokensRaw,
+    schemaContext
+  );
   if (!step7Res.ok) {
     markStep(steps, 7, 'failed', step7Res.error);
     return {
@@ -1239,7 +1287,14 @@ export function validateSqlStatic(
       steps,
     };
   }
-  markStep(steps, 7, 'passed', 'Zero sensitive column identifiers (customers.email) present.');
+  markStep(
+    steps,
+    7,
+    'passed',
+    step7Res.isEmpty
+      ? 'No sensitive columns designated for active dataset.'
+      : `Zero sensitive column identifiers (${step7Res.label}) present.`
+  );
 
   const step8Res = checkStep8WholeTokens(
     lex.wholeWordTokensUpper,
@@ -1268,29 +1323,154 @@ export function validateSqlStatic(
     validatedSql: cleanSql,
     tablesUsed: step6Res.tablesUsed,
     limitValue: step4Res.limitValue,
+    placeholderCount: lex.placeholderCount,
     steps,
+  };
+}
+
+/**
+ * Counts positional `?` SQL bind placeholders outside comments, string literals,
+ * and quoted identifiers.
+ */
+export function countSqlPlaceholders(rawSql: string): number {
+  const lex = analyzeSqlLexically(rawSql);
+  if (!lex.ok) {
+    throw new Error(lex.error ?? 'Failed to lexically analyze SQL placeholders.');
+  }
+  return lex.placeholderCount;
+}
+
+/**
+ * Validates SQL bind parameter count and value types (`string | number | null`, finite numbers only).
+ */
+export function validateSqlBindParams(
+  rawSql: string,
+  params: ReadonlyArray<SqlBindValue>
+): { ok: true; boundParams: SqlBindValue[]; placeholderCount: number } | { ok: false; error: string } {
+  if (!Array.isArray(params)) {
+    return { ok: false, error: 'SQL bind parameters must be provided as an array.' };
+  }
+
+  let placeholderCount: number;
+  try {
+    placeholderCount = countSqlPlaceholders(rawSql);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  if (placeholderCount !== params.length) {
+    return {
+      ok: false,
+      error: `Bind parameter count mismatch: SQL contains ${placeholderCount} '?' placeholder(s), but ${params.length} parameter(s) were supplied.`,
+    };
+  }
+
+  const normalized: SqlBindValue[] = [];
+  for (let idx = 0; idx < params.length; idx++) {
+    const val: unknown = params[idx];
+    if (val === null) {
+      normalized.push(null);
+    } else if (typeof val === 'string') {
+      normalized.push(val);
+    } else if (typeof val === 'number') {
+      if (!Number.isFinite(val)) {
+        return {
+          ok: false,
+          error: `Bind parameter at index ${idx} must be a finite number (received ${String(val)}).`,
+        };
+      }
+      normalized.push(val);
+    } else {
+      return {
+        ok: false,
+        error: `Bind parameter at index ${idx} has unsupported type '${typeof val}'. Only string, finite number, or null are permitted.`,
+      };
+    }
+  }
+
+  return { ok: true, boundParams: normalized, placeholderCount };
+}
+
+export type SqlStaticWithParamsResult =
+  | (SqlStaticValidationSuccess & { boundParams: SqlBindValue[]; placeholderCount: number })
+  | Exclude<SqlStaticValidationResult, SqlStaticValidationSuccess>;
+
+/**
+ * Validates static SQL safety (Steps 1-8) and strictly verifies positional `?` bind parameters.
+ */
+export function validateSqlStaticWithParams(
+  rawSql: string,
+  schemaContext: SchemaContext,
+  params: ReadonlyArray<SqlBindValue>
+): SqlStaticWithParamsResult {
+  const staticRes = validateSqlStatic(rawSql, schemaContext);
+  if (!staticRes.valid) {
+    return staticRes;
+  }
+
+  const paramRes = validateSqlBindParams(staticRes.validatedSql, params);
+  if (!paramRes.ok) {
+    const steps = staticRes.steps.map((s) => ({ ...s }));
+    markStep(steps, 1, 'failed', paramRes.error);
+    return {
+      valid: false,
+      failedStep: 1,
+      error: `Step 1: ${paramRes.error}`,
+      steps,
+    };
+  }
+
+  return {
+    ...staticRes,
+    placeholderCount: paramRes.placeholderCount,
+    boundParams: paramRes.boundParams,
   };
 }
 
 export async function validateSqlWithDryRun(
   rawSql: string,
   schemaContext: SchemaContext,
-  client: DbClient
+  client: DbClient,
+  params?: ReadonlyArray<SqlBindValue>
 ): Promise<SqlFullValidationResult> {
-  const staticRes = validateSqlStatic(rawSql, schemaContext);
-  if (!staticRes.valid) {
-    return {
-      valid: false,
-      tablesUsed: [],
-      failedStep: staticRes.failedStep,
-      error: staticRes.error,
-      steps: staticRes.steps,
-    };
+  let staticRes: SqlStaticValidationResult;
+  let boundParams: SqlBindValue[] | undefined;
+
+  if (params !== undefined) {
+    const withParams = validateSqlStaticWithParams(rawSql, schemaContext, params);
+    if (!withParams.valid) {
+      return {
+        valid: false,
+        tablesUsed: [],
+        failedStep: withParams.failedStep,
+        error: withParams.error,
+        steps: withParams.steps,
+      };
+    }
+    staticRes = withParams;
+    boundParams = withParams.boundParams;
+  } else {
+    staticRes = validateSqlStatic(rawSql, schemaContext);
+    if (!staticRes.valid) {
+      return {
+        valid: false,
+        tablesUsed: [],
+        failedStep: staticRes.failedStep,
+        error: staticRes.error,
+        steps: staticRes.steps,
+      };
+    }
   }
 
   const steps = staticRes.steps.map((s) => ({ ...s }));
   try {
-    const dryRunRes = await client.dryRun(staticRes.validatedSql);
+    const dryRunRes =
+      boundParams !== undefined
+        ? await client.dryRun(staticRes.validatedSql, undefined, boundParams)
+        : await client.dryRun(staticRes.validatedSql);
     markStep(
       steps,
       9,
@@ -1302,6 +1482,7 @@ export async function validateSqlWithDryRun(
       validatedSql: staticRes.validatedSql,
       tablesUsed: staticRes.tablesUsed,
       limitValue: staticRes.limitValue,
+      placeholderCount: staticRes.placeholderCount,
       steps,
       dryRunDurationMs: dryRunRes.durationMs,
     };
@@ -1313,6 +1494,7 @@ export async function validateSqlWithDryRun(
       valid: false,
       tablesUsed: staticRes.tablesUsed,
       limitValue: staticRes.limitValue,
+      placeholderCount: staticRes.placeholderCount,
       failedStep: 9,
       error: errText,
       steps,

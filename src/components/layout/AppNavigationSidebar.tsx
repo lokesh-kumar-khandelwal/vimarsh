@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Database,
   FlaskConical,
+  FolderOpen,
   History,
   MessageSquareText,
   ShieldCheck,
@@ -27,6 +28,10 @@ interface AppNavigationSidebarProps {
   ) => void;
   showQueryHistory: boolean;
   showDataReference: boolean;
+  showDatasets?: boolean;
+  datasetCount?: number;
+  activeDatasetName?: string;
+  onToggleDatasets?: () => void;
   historyCount: number;
   tableCount: number;
   isLoading: boolean;
@@ -41,6 +46,10 @@ export const AppNavigationSidebar: React.FC<AppNavigationSidebarProps> = ({
   onTriggerAskAction,
   showQueryHistory,
   showDataReference,
+  showDatasets = false,
+  datasetCount,
+  activeDatasetName,
+  onToggleDatasets,
   historyCount,
   tableCount,
   isLoading,
@@ -58,7 +67,9 @@ export const AppNavigationSidebar: React.FC<AppNavigationSidebarProps> = ({
   const isAskArea = workspaceArea === 'ask';
   const isHistoryActive = isAskArea && showQueryHistory;
   const isDataRefActive = isAskArea && showDataReference;
-  const isAskActive = isAskArea && !showQueryHistory && !showDataReference;
+  const isDatasetsActive = isAskArea && showDatasets;
+  const isAskActive =
+    isAskArea && !showQueryHistory && !showDataReference && !showDatasets;
 
   return (
     <div className="flex flex-col justify-between h-full gap-6">
@@ -214,6 +225,32 @@ export const AppNavigationSidebar: React.FC<AppNavigationSidebarProps> = ({
                   }`}
                 />
               </button>
+
+              {onToggleDatasets && (
+                <button
+                  type="button"
+                  data-testid="nav-datasets-button"
+                  onClick={onToggleDatasets}
+                  aria-expanded={isDatasetsActive}
+                  aria-pressed={isDatasetsActive}
+                  aria-current={isDatasetsActive ? 'true' : undefined}
+                  className={`w-full text-left px-3.5 py-2.5 text-xs font-mono uppercase tracking-wider rounded-none border transition-colors flex items-center justify-between gap-2 cursor-pointer ${
+                    isDatasetsActive
+                      ? 'border-[#e4e4e7] bg-[#e4e4e7]/[0.04] text-[#38bdf8] font-bold'
+                      : 'border-transparent text-[#e4e4e7]/65 hover:text-[#e4e4e7] hover:bg-[#e4e4e7]/[0.02]'
+                  }`}
+                >
+                  <span>
+                    DATASETS
+                    {typeof datasetCount === 'number' ? ` (${datasetCount})` : ''}
+                  </span>
+                  <FolderOpen
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      isDatasetsActive ? 'text-[#38bdf8]' : 'opacity-75'
+                    }`}
+                  />
+                </button>
+              )}
             </nav>
 
             <div className="space-y-2 pt-2 border-t border-[#e4e4e7]/15">
@@ -239,6 +276,15 @@ export const AppNavigationSidebar: React.FC<AppNavigationSidebarProps> = ({
       <div className="pt-4 border-t border-[#e4e4e7]/15 space-y-2">
         <div className="label-mono">DATABASE STATUS</div>
         <div className="space-y-1 font-mono text-xs text-[#e4e4e7]">
+          {activeDatasetName && (
+            <div
+              className="truncate text-[#38bdf8]"
+              title={activeDatasetName}
+              data-testid="sidebar-active-dataset-name"
+            >
+              Dataset: {activeDatasetName}
+            </div>
+          )}
           <div>sql.js: {SQL_JS_VERSION}</div>
           <div className="truncate" title={GEMINI_MODEL}>
             Model: {GEMINI_MODEL}

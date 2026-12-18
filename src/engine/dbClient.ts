@@ -13,15 +13,22 @@
  */
 
 import type {
+  DatasetId,
+  DatasetLoadSuccessPayload,
+  DatasetTableInput,
   DryRunResult,
   InitSuccessPayload,
   QueryExecutionResult,
   SchemaContext,
+  SemanticProfile,
+  SnapshotExportPayload,
+  SqlBindValue,
   ValidatedSql,
   WorkerRequest,
   WorkerRequestType,
   WorkerResponse,
 } from '../types';
+import { DEMO_DATASET_ID } from './context';
 
 export type DbClientState = 'uninitialized' | 'initializing' | 'ready' | 'error';
 
@@ -36,17 +43,25 @@ interface PendingRequest {
   timeoutId?: ReturnType<typeof setTimeout>;
 }
 
+export type TimeoutRecoveryHandler = (
+  datasetId: DatasetId
+) => Promise<DatasetLoadSuccessPayload | null>;
+
 const TIMEOUT_SENTINEL = '__VIMARSH_WORKER_TIMEOUT__';
 
 export class DbClient {
   private worker: Worker | null = null;
   private state: DbClientState = 'uninitialized';
   private lastError: string | null = null;
+  private recoveryError: string | null = null;
   private epoch = 0;
   private requestCounter = 0;
   private pending = new Map<string, PendingRequest>();
   private lastInitPayload: InitSuccessPayload | null = null;
   private lastNowIsoLocal: string | undefined = undefined;
+  private activeDatasetId: DatasetId = DEMO_DATASET_ID;
+  private activeSemanticProfile: SemanticProfile | undefined = undefined;
+  private timeoutRecoveryHandler: TimeoutRecoveryHandler | null = null;
   private readonly workerFactory?: () => Worker;
   private initPromise: Promise<InitSuccessPayload> | null = null;
 
@@ -68,6 +83,22 @@ export class DbClient {
 
   public getLastInitPayload(): InitSuccessPayload | null {
     return this.lastInitPayload;
+  }
+
+  public getActiveDatasetId(): DatasetId {
+    return this.activeDatasetId;
+  }
+
+  public getActiveSemanticProfile(): SemanticProfile | undefined {
+    return this.activeSemanticProfile;
+  }
+
+  public getRecoveryError(): string | null {
+    return this.recoveryError;
+  }
+
+  public setTimeoutRecoveryHandler(handler: TimeoutRecoveryHandler | null): void {
+    this.timeoutRecoveryHandler = handler;
   }
 
   public getEpoch(): number {
@@ -246,6 +277,9 @@ export class DbClient {
 
         if (this.epoch === attemptEpoch) {
           this.lastInitPayload = result;
+          this.activeDatasetId = result.datasetId ?? DEMO_DATASET_ID;
+          this.activeSemanticProfile = result.schemaContext.semanticProfile;
+          this.recoveryError = null;
           this.state = 'ready';
           this.lastError = null;
         }
@@ -291,29 +325,181 @@ export class DbClient {
   }
 
   /**
+   * MODE A (authorized setup/import): Imports structured table definitions and rows
+   * into a fresh SQLite database inside the Worker, locked to read-only mode.
+   */
+  public async importDatasetTables(
+    datasetId: DatasetId,
+    tables: DatasetTableInput[],
+    semanticProfile?: SemanticProfile,
+    timeoutMs = 30000
+  ): Promise<DatasetLoadSuccessPayload> {
+    if (!this.worker) {
+      this.spawnWorker();
+    }
+    const result = await this.sendRequest<DatasetLoadSuccessPayload>(
+      'IMPORT_DATASET_TABLES',
+      {
+        datasetId,
+        tables,
+        ...(semanticProfile ? { semanticProfile } : {}),
+      },
+      timeoutMs
+    );
+    this.activeDatasetId = result.datasetId;
+    this.activeSemanticProfile = result.schemaContext.semanticProfile ?? semanticProfile;
+    this.recoveryError = null;
+    this.state = 'ready';
+    this.lastError = null;
+    if (this.lastInitPayload) {
+      this.lastInitPayload = {
+        ...this.lastInitPayload,
+        datasetId: result.datasetId,
+        mode: result.mode,
+        schemaContext: result.schemaContext,
+      };
+    }
+    return result;
+  }
+
+  /**
+   * MODE A (authorized setup/load): Restores a persisted SQLite binary snapshot
+   * into a fresh Worker database instance locked to read-only mode.
+   */
+  public async loadDatasetSnapshot(
+    datasetId: DatasetId,
+    snapshot: Uint8Array,
+    semanticProfile?: SemanticProfile,
+    timeoutMs = 30000
+  ): Promise<DatasetLoadSuccessPayload> {
+    if (!this.worker) {
+      this.spawnWorker();
+    }
+    const result = await this.sendRequest<DatasetLoadSuccessPayload>(
+      'LOAD_DATASET_SNAPSHOT',
+      {
+        datasetId,
+        snapshot: snapshot.slice(),
+        ...(semanticProfile ? { semanticProfile } : {}),
+      },
+      timeoutMs
+    );
+    if (result.mode !== 'READ_ONLY' || result.schemaContext.pragmaQueryOnly !== true) {
+      this.state = 'error';
+      this.activeDatasetId = '';
+      this.activeSemanticProfile = undefined;
+      this.lastError = `Dataset '${datasetId}' could not be locked into read-only mode (PRAGMA query_only != 1).`;
+      this.recoveryError = this.lastError;
+      throw new Error(this.lastError);
+    }
+    this.activeDatasetId = result.datasetId;
+    this.activeSemanticProfile = result.schemaContext.semanticProfile ?? semanticProfile;
+    this.recoveryError = null;
+    this.state = 'ready';
+    this.lastError = null;
+    if (this.lastInitPayload) {
+      this.lastInitPayload = {
+        ...this.lastInitPayload,
+        datasetId: result.datasetId,
+        mode: result.mode,
+        schemaContext: result.schemaContext,
+      };
+    }
+    return result;
+  }
+
+  /**
+   * MODE B (read-only): Exports the active SQLite database bytes for IndexedDB persistence.
+   */
+  public async exportSnapshot(timeoutMs = 15000): Promise<SnapshotExportPayload> {
+    if (this.state !== 'ready') {
+      throw new Error('Database is not ready. Call init() before exportSnapshot().');
+    }
+    return this.sendRequest<SnapshotExportPayload>('EXPORT_SNAPSHOT', undefined, timeoutMs);
+  }
+
+  private async recoverAfterTimeout(cause: unknown): Promise<never> {
+    const timedOutDatasetId = this.activeDatasetId || DEMO_DATASET_ID;
+    this.terminate('Query timed out');
+
+    if (timedOutDatasetId === DEMO_DATASET_ID) {
+      try {
+        await this.init(this.lastNowIsoLocal);
+      } catch {
+        // State is already recorded as 'error' by init()
+      }
+      throw new Error('Query timed out', { cause });
+    }
+
+    // Custom dataset: NEVER silently fall back to demo_ecommerce.
+    if (!this.timeoutRecoveryHandler) {
+      const msg = `Query timed out. Dataset '${timedOutDatasetId}' could not be restored because no snapshot recovery handler is configured.`;
+      this.state = 'error';
+      this.activeDatasetId = '';
+      this.activeSemanticProfile = undefined;
+      this.lastInitPayload = null;
+      this.lastError = msg;
+      this.recoveryError = msg;
+      throw new Error(msg, { cause });
+    }
+
+    try {
+      const restored = await this.timeoutRecoveryHandler(timedOutDatasetId);
+      if (
+        !restored ||
+        restored.datasetId !== timedOutDatasetId ||
+        restored.mode !== 'READ_ONLY' ||
+        restored.schemaContext.pragmaQueryOnly !== true
+      ) {
+        const detail = !restored
+          ? 'persisted snapshot was not found'
+          : restored.datasetId !== timedOutDatasetId
+            ? `restored dataset '${restored.datasetId}' did not match '${timedOutDatasetId}'`
+            : 'restored database could not verify PRAGMA query_only = 1';
+        throw new Error(detail);
+      }
+      this.activeDatasetId = restored.datasetId;
+      this.activeSemanticProfile = restored.schemaContext.semanticProfile;
+      this.state = 'ready';
+      this.lastError = null;
+      this.recoveryError = null;
+    } catch (restoreErr) {
+      const reason = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
+      const msg = `Query timed out. Failed to restore dataset '${timedOutDatasetId}': ${reason}. Select a dataset to continue.`;
+      this.terminate(msg);
+      this.state = 'error';
+      this.activeDatasetId = '';
+      this.activeSemanticProfile = undefined;
+      this.lastInitPayload = null;
+      this.lastError = msg;
+      this.recoveryError = msg;
+      throw new Error(msg, { cause: restoreErr });
+    }
+
+    throw new Error('Query timed out', { cause });
+  }
+
+  /**
    * Step 9: Runs EXPLAIN QUERY PLAN in the Worker.
    * Accepts ONLY the branded type ValidatedSql.
-   * On 5-second timeout: terminates the worker, re-creates it with fresh deterministic seed,
-   * and throws "Query timed out".
+   * On timeout: terminates worker, restores active dataset (demo OR persisted custom snapshot),
+   * and throws "Query timed out" (or an explicit recovery failure without substituting demo).
    */
   public async dryRun(
     sql: ValidatedSql,
-    timeoutMs: number = WORKER_QUERY_TIMEOUT_MS
+    timeoutMs: number = WORKER_QUERY_TIMEOUT_MS,
+    params?: ReadonlyArray<SqlBindValue>
   ): Promise<DryRunResult> {
     if (this.state !== 'ready') {
       throw new Error('Database is not ready. Call init() before dryRun().');
     }
+    const payload: WorkerRequest['payload'] =
+      params !== undefined ? { sql, params: [...params] } : { sql };
     try {
-      return await this.sendRequest<DryRunResult>('DRY_RUN', { sql }, timeoutMs);
+      return await this.sendRequest<DryRunResult>('DRY_RUN', payload, timeoutMs);
     } catch (err) {
       if (err instanceof Error && err.message === TIMEOUT_SENTINEL) {
-        this.terminate('Query timed out');
-        try {
-          await this.init(this.lastNowIsoLocal);
-        } catch {
-          // If re-init fails, state is already set to error
-        }
-        throw new Error('Query timed out', { cause: err });
+        return await this.recoverAfterTimeout(err);
       }
       throw err;
     }
@@ -322,27 +508,24 @@ export class DbClient {
   /**
    * Step 10: Executes a ValidatedSql query in the Worker (reading at most 1000 rows while stepping).
    * Accepts ONLY the branded type ValidatedSql.
-   * Execution timeout 5 seconds: on timeout terminates the worker, re-creates it (fresh deterministic seed),
-   * and throws "Query timed out".
+   * On timeout: terminates worker, restores active dataset (demo OR persisted custom snapshot),
+   * and throws "Query timed out" (or an explicit recovery failure without substituting demo).
    */
   public async execute(
     sql: ValidatedSql,
-    timeoutMs: number = WORKER_QUERY_TIMEOUT_MS
+    timeoutMs: number = WORKER_QUERY_TIMEOUT_MS,
+    params?: ReadonlyArray<SqlBindValue>
   ): Promise<QueryExecutionResult> {
     if (this.state !== 'ready') {
       throw new Error('Database is not ready. Call init() before execute().');
     }
+    const payload: WorkerRequest['payload'] =
+      params !== undefined ? { sql, params: [...params] } : { sql };
     try {
-      return await this.sendRequest<QueryExecutionResult>('EXECUTE', { sql }, timeoutMs);
+      return await this.sendRequest<QueryExecutionResult>('EXECUTE', payload, timeoutMs);
     } catch (err) {
       if (err instanceof Error && err.message === TIMEOUT_SENTINEL) {
-        this.terminate('Query timed out');
-        try {
-          await this.init(this.lastNowIsoLocal);
-        } catch {
-          // If re-init fails, state is already set to error
-        }
-        throw new Error('Query timed out', { cause: err });
+        return await this.recoverAfterTimeout(err);
       }
       throw err;
     }

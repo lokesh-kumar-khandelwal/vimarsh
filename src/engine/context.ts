@@ -1,6 +1,7 @@
-import type { GlossaryEntry, JoinHint } from '../types';
+import type { GlossaryEntry, JoinHint, SchemaContext, SemanticProfile } from '../types';
 
 export const DB_DIALECT = 'SQLite' as const;
+export const DEMO_DATASET_ID = 'demo_ecommerce' as const;
 
 export const ENUM_VALUES: Record<string, readonly string[]> = {
   'orders.status': ['pending', 'shipped', 'delivered', 'cancelled'],
@@ -194,3 +195,143 @@ export const GLOSSARY: GlossaryEntry[] = [
     formulaOrRule: 'No date filter applied; include "All-time period assumed" in assumptions.',
   },
 ];
+
+function cleanNormalizedIdent(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[`"[\s]+|[`"\s\]]+$/g, '')
+    .toLowerCase();
+}
+
+export interface SensitiveMatcher {
+  readonly qualifiedColumns: ReadonlySet<string>;
+  readonly columnNames: ReadonlySet<string>;
+  readonly displayLabel: string;
+  readonly isEmpty: boolean;
+  matchesIdentifier: (identifier: string) => boolean;
+  matchesQualified: (tableName: string, columnName: string) => boolean;
+}
+
+/**
+ * Builds a dataset-scoped matcher for Step 7 sensitive-column enforcement.
+ * - When `schemaContext` is omitted, defaults to the built-in demo e-commerce sensitive set.
+ * - When `schemaContext` is provided, derives rules strictly from that dataset's metadata
+ *   (so custom datasets never inherit demo `customers.email` rules unless declared).
+ */
+export function buildSensitiveMatcher(schemaContext?: SchemaContext): SensitiveMatcher {
+  const qualifiedColumns = new Set<string>();
+  const columnNames = new Set<string>();
+
+  const registerEntry = (rawEntry: string) => {
+    const cleaned = cleanNormalizedIdent(rawEntry);
+    if (!cleaned) return;
+    if (cleaned.includes('.')) {
+      const parts = cleaned.split('.').map((p) => cleanNormalizedIdent(p)).filter(Boolean);
+      if (parts.length >= 2) {
+        const tbl = parts[parts.length - 2];
+        const col = parts[parts.length - 1];
+        qualifiedColumns.add(`${tbl}.${col}`);
+        columnNames.add(col);
+      } else if (parts.length === 1) {
+        columnNames.add(parts[0]);
+      }
+    } else {
+      columnNames.add(cleaned);
+    }
+  };
+
+  if (!schemaContext) {
+    for (const col of SENSITIVE_COLUMNS) registerEntry(col);
+    for (const name of SENSITIVE_COLUMN_NAMES) registerEntry(name);
+  } else {
+    for (const col of schemaContext.sensitiveColumns ?? []) {
+      registerEntry(col);
+    }
+    for (const name of schemaContext.sensitiveColumnNames ?? []) {
+      registerEntry(name);
+    }
+    for (const col of schemaContext.semanticProfile?.sensitiveColumns ?? []) {
+      registerEntry(col);
+    }
+    for (const meta of schemaContext.semanticProfile?.sensitiveColumnMetadata ?? []) {
+      const tbl = cleanNormalizedIdent(meta.table);
+      const col = cleanNormalizedIdent(meta.column);
+      if (tbl && col) {
+        qualifiedColumns.add(`${tbl}.${col}`);
+        columnNames.add(col);
+      }
+    }
+    for (const tbl of schemaContext.tables ?? []) {
+      const tblNorm = cleanNormalizedIdent(tbl.name);
+      for (const col of tbl.columns ?? []) {
+        if (col.isSensitive) {
+          const colNorm = cleanNormalizedIdent(col.name);
+          if (tblNorm && colNorm) {
+            qualifiedColumns.add(`${tblNorm}.${colNorm}`);
+          }
+          if (colNorm) {
+            columnNames.add(colNorm);
+          }
+        }
+      }
+    }
+  }
+
+  const labelItems =
+    qualifiedColumns.size > 0
+      ? Array.from(qualifiedColumns)
+      : Array.from(columnNames);
+
+  return {
+    qualifiedColumns,
+    columnNames,
+    displayLabel: labelItems.join(', '),
+    isEmpty: qualifiedColumns.size === 0 && columnNames.size === 0,
+    matchesIdentifier(identifier: string): boolean {
+      if (qualifiedColumns.size === 0 && columnNames.size === 0) return false;
+      const cleaned = cleanNormalizedIdent(identifier);
+      if (!cleaned) return false;
+      if (qualifiedColumns.has(cleaned)) return true;
+      const parts = cleaned.split('.').map((p) => cleanNormalizedIdent(p));
+      const colName = parts[parts.length - 1];
+      return columnNames.has(colName);
+    },
+    matchesQualified(tableName: string, columnName: string): boolean {
+      if (qualifiedColumns.size === 0 && columnNames.size === 0) return false;
+      const tbl = cleanNormalizedIdent(tableName);
+      const col = cleanNormalizedIdent(columnName);
+      if (!col) return false;
+      if (tbl && qualifiedColumns.has(`${tbl}.${col}`)) return true;
+      return columnNames.has(col);
+    },
+  };
+}
+
+export function buildDemoEcommerceSemanticProfile(): SemanticProfile {
+  return {
+    datasetId: DEMO_DATASET_ID,
+    tableDescriptions: { ...TABLE_DESCRIPTIONS },
+    columnDescriptions: { ...COLUMN_DESCRIPTIONS },
+    displayNames: {},
+    enumValues: { ...ENUM_VALUES },
+    freeFormColumns: [...FREE_FORM_TEXT_COLUMNS],
+    sensitiveColumns: [...SENSITIVE_COLUMNS],
+    sensitiveColumnMetadata: [
+      {
+        table: 'customers',
+        column: 'email',
+        reason: 'Customer email address (restricted PII)',
+      },
+    ],
+    joinHints: JOIN_HINTS.map((h) => ({ ...h })),
+    glossary: GLOSSARY.map((g) => ({ ...g })),
+    relationships: JOIN_HINTS.map((h) => ({
+      leftTable: h.leftTable,
+      leftColumn: h.leftColumn,
+      rightTable: h.rightTable,
+      rightColumn: h.rightColumn,
+      description: h.description,
+    })),
+    updatedAt: new Date().toISOString(),
+  };
+}
